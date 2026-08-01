@@ -1,0 +1,36 @@
+# --- Credentials / secrets (never commit) ---
+.env
+.env.*
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+auth.txt
+*auth-file*
+credentials.xml
+*credentials*.xml
+jenkins-map-auth-*
+
+# --- Tool artifacts ---
+jenkins-cli.jar
+jenkins-map-cli-*.jar
+map.json
+*.map.json
+out/
+output/
+
+# --- Python / venv ---
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# --- Editor / OS ---
+.DS_Store
+.idea/
+.vscode/
+*.swp

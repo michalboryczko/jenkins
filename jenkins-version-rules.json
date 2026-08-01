@@ -1,0 +1,81 @@
+{
+  "schema": 1,
+  "description": "Data-driven version-difference rules for jenkins-map.py. Edit this file to teach the mapper about a new (or old) Jenkins version WITHOUT touching code. Each rule's `when` predicate is matched against the detected X-Jenkins version; matching rules contribute `note` lines and merge their `set` block into the resolved capability profile (later rules override earlier ones). Predicate operators: lt, le, gt, ge, eq (version string), in (list of versions), always (bool), unknown (bool, matches when the version can't be read). Multiple operators in one `when` are AND-ed.",
+  "defaults": {
+    "builtin_node_label": "(built-in)",
+    "cli_websocket": true,
+    "cli_remoting": "removed",
+    "agent_jnlp": "jenkins-agent.jnlp",
+    "crumb_session_bound": true,
+    "groovy_auth": "spring-security (ACL.SYSTEM2, lookupCredentialsInItem)",
+    "ssh_legacy_algos": false,
+    "weekly": false
+  },
+  "rules": [
+    {
+      "id": "builtin-master-naming",
+      "when": { "lt": "2.319" },
+      "set": { "builtin_node_label": "(master)" },
+      "note": "built-in node is named '(master)' in URLs (URL-encode as %28master%29); rename to '(built-in)' landed ~2.319"
+    },
+    {
+      "id": "agent-jnlp-slave",
+      "when": { "lt": "2.319" },
+      "set": { "agent_jnlp": "slave-agent.jnlp" },
+      "note": "agent JNLP descriptor is 'slave-agent.jnlp', not 'jenkins-agent.jnlp'"
+    },
+    {
+      "id": "cli-no-websocket",
+      "when": { "lt": "2.222" },
+      "set": { "cli_websocket": false },
+      "note": "CLI '-webSocket' transport does not exist before 2.222 — use the default HTTP transport"
+    },
+    {
+      "id": "cli-remoting-enabled",
+      "when": { "lt": "2.165" },
+      "set": { "cli_remoting": "enabled" },
+      "note": "remoting-based CLI is still enabled (a well-known attack surface — disable it if reachable)"
+    },
+    {
+      "id": "cli-remoting-disabled",
+      "when": { "ge": "2.165", "lt": "2.222" },
+      "set": { "cli_remoting": "disabled" },
+      "note": "remoting-based CLI is disabled by default (removed entirely in 2.222)"
+    },
+    {
+      "id": "crumb-reusable",
+      "when": { "lt": "2.176.2" },
+      "set": { "crumb_session_bound": false },
+      "note": "CSRF crumbs are reusable without a session cookie (pre SECURITY-626)"
+    },
+    {
+      "id": "crumb-session-bound",
+      "when": { "ge": "2.176.2", "lt": "2.400" },
+      "set": { "crumb_session_bound": true },
+      "note": "CSRF crumbs are session-bound (SECURITY-626) — authenticate with an API token to sidestep cookie handling"
+    },
+    {
+      "id": "groovy-acegi",
+      "when": { "lt": "2.266" },
+      "set": { "groovy_auth": "acegi (ACL.SYSTEM, lookupCredentials)" },
+      "note": "script-console/Groovy uses org.acegisecurity.Authentication + ACL.SYSTEM; lookupCredentials(...), not lookupCredentialsInItem(...) (Spring Security 5 migration was 2.266)"
+    },
+    {
+      "id": "ssh-legacy-algos",
+      "when": { "lt": "2.319" },
+      "set": { "ssh_legacy_algos": true },
+      "note": "SSHD offers only ssh-rsa (RSA/SHA-1); OpenSSH 8.8+ needs -o PubkeyAcceptedAlgorithms=+ssh-rsa -o HostKeyAlgorithms=+ssh-rsa"
+    },
+    {
+      "id": "weekly-2143",
+      "when": { "in": ["2.143"] },
+      "set": { "weekly": true },
+      "note": "2.143 is a WEEKLY, not an LTS — it received no security backports after the following weekly"
+    },
+    {
+      "id": "version-unknown",
+      "when": { "unknown": true },
+      "note": "could not read the X-Jenkins version header — falling back to live probing and modern defaults"
+    }
+  ]
+}

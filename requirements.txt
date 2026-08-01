@@ -1,0 +1,12 @@
+# jenkins-map.py has NO third-party dependencies — it uses only the Python 3
+# standard library (urllib, ssl, subprocess, xml.etree, json, argparse, ...).
+#
+# This file exists so the project works cleanly inside a virtualenv workflow:
+#
+#     python3 -m venv .venv
+#     source .venv/bin/activate
+#     pip install -r requirements.txt      # installs nothing — that's expected
+#     ./jenkins-map.py --help
+#
+# Requires Python 3.9 or newer. Add pinned dependencies below only if the tool
+# ever grows one.
