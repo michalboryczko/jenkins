@@ -54,6 +54,54 @@ token (rather than a password) avoids CSRF-crumb handling on every version.
 
 ---
 
+## Configuration (`.env`)
+
+Instead of env vars or flags, drop a `.env` file in the project (copy
+[`.env.example`](.env.example)). It is loaded automatically; precedence for every
+value is **CLI flag > real environment variable > `.env`**.
+
+```ini
+JENKINS_URL=https://jenkins.example.com
+JENKINS_USER=michal
+JENKINS_TOKEN=11abc...
+JENKINS_OUTPUT_DIR=./output
+```
+
+`.env` is gitignored — never commit real tokens. Point at an alternate file with
+`--env path/to/file`.
+
+---
+
+## Saved output (per host, with raw calls)
+
+Set a base directory (`JENKINS_OUTPUT_DIR` or `--output-dir DIR`) and every run is
+persisted under `DIR/hosts/<host>/`:
+
+```
+<output-dir>/hosts/jenkins.example.com/
+├── map.json          parsed map (structured)
+├── map.txt           parsed map (human-readable, same as stdout)
+├── manifest.json     run metadata: version, transport, counts, capabilities
+├── calls.jsonl       one line per call — seq, method, url, status, bytes, file
+└── raw/
+    ├── 0001_GET_api-json.txt           full request + response, headers + body
+    ├── 0002_GET_whoAmI-api-json.txt
+    └── ...                             (CLI runs record argv + rc + stdout/stderr)
+```
+
+Both parsed artifacts **and** the raw request/response of every call are stored,
+so a map is fully auditable and reproducible. The `Authorization` header is
+redacted in the raw transcripts; the output tree is gitignored and meant to stay
+local. Re-running refreshes `raw/` from scratch. Use `--no-raw` to keep only the
+parsed artifacts.
+
+```bash
+./jenkins-map.py --output-dir ./output          # or set JENKINS_OUTPUT_DIR in .env
+./jenkins-map.py --output-dir ./output --no-raw # parsed map only, no raw capture
+```
+
+---
+
 ## What it maps
 
 The default run maps the full structure:
@@ -163,6 +211,7 @@ connection:
   --auth-file FILE     file containing 'user:token'
   --insecure           skip TLS certificate verification
   --timeout SECS       per-request timeout (default 30)
+  --env FILE           path to a .env file (default: ./.env or next to the script)
 
 transport:
   --transport {http,cli,auto}   default: http
@@ -183,6 +232,8 @@ output:
   --depth N            max folder recursion depth (-1 = unlimited)
   --json               emit JSON instead of the human tree
   -o, --output FILE    write to FILE instead of stdout
+  --output-dir DIR     save per-host output to DIR/hosts/<host>/ (env JENKINS_OUTPUT_DIR)
+  --no-raw             when saving, skip raw request/response capture
 ```
 
 ---

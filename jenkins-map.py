@@ -43,10 +43,12 @@ from __future__ import annotations
 
 import argparse
 import base64
+import datetime
 import hashlib
 import json
 import os
 import re
+import shutil
 import socket
 import ssl
 import subprocess
@@ -123,6 +125,202 @@ class JenkinsError(Exception):
     def __init__(self, message: str, status: int | None = None):
         super().__init__(message)
         self.status = status
+
+
+# ---------------------------------------------------------------------------
+# Config (.env) and per-host output recording
+# ---------------------------------------------------------------------------
+
+
+def load_dotenv(path: str | None) -> dict:
+    """Minimal KEY=VALUE .env parser (no third-party dependency)."""
+    data: dict = {}
+    if not path or not os.path.isfile(path):
+        return data
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export "):
+                    line = line[len("export "):]
+                if "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                key, val = key.strip(), val.strip()
+                # strip an inline comment on unquoted values
+                if val and val[0] not in "\"'" and "#" in val:
+                    val = val.split("#", 1)[0].strip()
+                if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
+                    val = val[1:-1]
+                data[key] = val
+    except OSError:
+        pass
+    return data
+
+
+def _env_path(explicit: str | None) -> str | None:
+    if explicit:
+        return explicit
+    here = os.path.dirname(os.path.abspath(__file__))
+    for cand in (".env", os.path.join(here, ".env")):
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
+def _now_iso() -> str:
+    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def slug_host(url_or_host: str) -> str:
+    s = url_or_host or "unknown-host"
+    if "://" in s:
+        p = urllib.parse.urlparse(s)
+        s = p.netloc or p.path
+    s = s.split("@")[-1]                          # drop any embedded credentials
+    s = re.sub(r"[^A-Za-z0-9._-]+", "_", s).strip("._-")
+    return s or "unknown-host"
+
+
+def _slug_path(url: str) -> str:
+    p = urllib.parse.urlparse(url)
+    s = re.sub(r"[^A-Za-z0-9]+", "-", p.path.strip("/")).strip("-")
+    return (s or "root")[:50]
+
+
+def _redact_header(key: str, value: str) -> str:
+    if key.lower() == "authorization":
+        scheme = value.split(" ", 1)[0] if " " in value else "Basic"
+        return f"{scheme} <redacted>"
+    return value
+
+
+def count_tree(items: list) -> tuple[int, int]:
+    jobs = folders = 0
+    for it in items or []:
+        if it.get("container"):
+            folders += 1
+            cj, cf = count_tree(it.get("children", []))
+            jobs += cj
+            folders += cf
+        else:
+            jobs += 1
+    return jobs, folders
+
+
+class Recorder:
+    """Writes per-host output under <base>/hosts/<host>/:
+
+        map.json / map.txt   the parsed map (structured + human)
+        manifest.json        run metadata + counts
+        calls.jsonl          one line per HTTP/CLI call (index)
+        raw/NNNN_*.txt       full request/response (or argv+stdout/stderr) per call
+
+    Request Authorization headers are redacted. The output tree is meant to stay
+    local (it is gitignored) — raw bodies are stored as received.
+    """
+
+    def __init__(self, host_dir: str, capture_raw: bool = True):
+        self.dir = host_dir
+        self.raw_dir = os.path.join(host_dir, "raw")
+        self.capture_raw = capture_raw
+        self.seq = 0
+        self.index: list = []
+        os.makedirs(self.dir, exist_ok=True)
+        if capture_raw:
+            if os.path.isdir(self.raw_dir):
+                shutil.rmtree(self.raw_dir)      # start each run with a clean raw/
+            os.makedirs(self.raw_dir, exist_ok=True)
+
+    def _next(self) -> int:
+        self.seq += 1
+        return self.seq
+
+    def _write(self, fname: str, text: str):
+        with open(os.path.join(self.raw_dir, fname), "w", encoding="utf-8") as fh:
+            fh.write(text if text.endswith("\n") else text + "\n")
+
+    def record_http(self, method, url, req_headers, status, resp_headers, body, error=None):
+        seq = self._next()
+        fname = f"{seq:04d}_{method}_{_slug_path(url)}.txt"
+        self.index.append({"seq": seq, "kind": "http", "method": method, "url": url,
+                           "status": status, "bytes": len(body or b""), "error": error,
+                           "ts": _now_iso(), "file": fname if self.capture_raw else None})
+        if not self.capture_raw:
+            return
+        lines = [f"# jenkins-map HTTP call #{seq}  {_now_iso()}", f"{method} {url}"]
+        for k, v in req_headers:
+            lines.append(f"> {k}: {_redact_header(k, v)}")
+        lines.append("")
+        if status is None:
+            lines.append(f"< ERROR: {error}")
+        else:
+            lines.append(f"< HTTP {status}")
+            for k, v in resp_headers:
+                lines.append(f"< {k}: {v}")
+            lines.append("")
+            try:
+                lines.append(body.decode("utf-8"))
+            except (UnicodeDecodeError, AttributeError):
+                lines.append(f"<{len(body or b'')} bytes of non-text body>")
+        self._write(fname, "\n".join(lines))
+
+    def record_cli(self, argv, rc, stdout, stderr):
+        seq = self._next()
+        cmd = argv[-1] if argv else "cmd"
+        slug = re.sub(r"[^A-Za-z0-9]+", "-", cmd)[:40] or "cmd"
+        fname = f"{seq:04d}_cli_{slug}.txt"
+        self.index.append({"seq": seq, "kind": "cli", "argv": argv, "rc": rc,
+                           "ts": _now_iso(), "file": fname if self.capture_raw else None})
+        if not self.capture_raw:
+            return
+        lines = [f"# jenkins-map CLI call #{seq}  {_now_iso()}",
+                 "$ " + " ".join(argv), f"(rc={rc})", "",
+                 "--- stdout ---", stdout or "", "--- stderr ---", stderr or ""]
+        self._write(fname, "\n".join(lines))
+
+    def finalize(self, result: dict, json_text: str, human_text: str) -> dict:
+        inst = result.get("instance", {})
+        jobs, folders = count_tree(result.get("jobs", []))
+        creds = 0
+        for store in (result.get("credentials") or {}).values():
+            if isinstance(store, dict):
+                for dd in store.get("domains", {}).values():
+                    if isinstance(dd, dict):
+                        creds += len(dd.get("credentials", []))
+        nodes = result.get("nodes")
+        manifest = {
+            "generated": _now_iso(),
+            "tool": "jenkins-map/1.1",
+            "source": result.get("source"),
+            "version": inst.get("version"),
+            "transport": inst.get("transport"),
+            "sections": [s for s in ALL_SECTIONS if s in result],
+            "counts": {
+                "folders": folders, "jobs": jobs,
+                "nodes": len(nodes.get("computers", [])) if isinstance(nodes, dict) else 0,
+                "views": len(result.get("views") or []),
+                "plugins": len(result.get("plugins") or []),
+                "credentials": creds,
+                "raw_calls": self.seq,
+            },
+            "capabilities": inst.get("capabilities"),
+            "warnings": result.get("errors") or {},
+        }
+        written = {}
+        for name, text in (("map.json", json_text + "\n"), ("map.txt", human_text + "\n"),
+                           ("manifest.json", json.dumps(manifest, indent=2) + "\n")):
+            path = os.path.join(self.dir, name)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            written[name] = path
+        with open(os.path.join(self.dir, "calls.jsonl"), "w", encoding="utf-8") as fh:
+            for entry in self.index:
+                fh.write(json.dumps(entry) + "\n")
+        written["calls.jsonl"] = os.path.join(self.dir, "calls.jsonl")
+        return written
 
 
 # ---------------------------------------------------------------------------
@@ -263,6 +461,13 @@ class HttpTransport:
         if user is not None and token is not None:
             raw = f"{user}:{token}".encode("utf-8")
             self._headers["Authorization"] = "Basic " + base64.b64encode(raw).decode("ascii")
+        self.recorder: Recorder | None = None
+
+    def _record(self, method, url, status, resp_headers, body, error=None):
+        if self.recorder:
+            self.recorder.record_http(
+                method, url, list(self._headers.items()), status,
+                list(resp_headers.items()) if resp_headers else [], body, error=error)
 
     def _full_url(self, path: str) -> str:
         if path.startswith("http://") or path.startswith("https://"):
@@ -284,18 +489,28 @@ class HttpTransport:
         try:
             resp = self._opener.open(req, timeout=self.timeout)
         except urllib.error.HTTPError as e:
+            err_body = b""
+            try:
+                err_body = e.read()
+            except Exception:  # noqa: BLE001 — best-effort capture of the error body
+                pass
+            self._record("GET", url, e.code, getattr(e, "headers", None), err_body,
+                         error=f"{e.code} {e.reason}")
             hint = {401: " (auth failed — check --user/--token)",
                     403: " (forbidden — account lacks permission)",
                     404: " (not found — endpoint may not exist on this version)"}.get(e.code, "")
             raise JenkinsError(f"HTTP {e.code} {e.reason} for {url}{hint}", status=e.code)
         except urllib.error.URLError as e:
+            self._record("GET", url, None, None, b"", error=str(e.reason))
             raise JenkinsError(f"cannot reach {url}: {e.reason}")
         except (socket.timeout, TimeoutError):
+            self._record("GET", url, None, None, b"", error="timeout")
             raise JenkinsError(f"timed out after {self.timeout}s for {url}")
 
         if self.version is None:
             self.version = resp.headers.get("X-Jenkins")
         body = resp.read()
+        self._record("GET", url, getattr(resp, "status", 200), resp.headers, body)
         try:
             return json.loads(body.decode("utf-8"))
         except (ValueError, UnicodeDecodeError) as e:
@@ -333,6 +548,7 @@ class CliTransport:
         self.mode = "ssh" if ssh else "jar"
         self._authfile: str | None = None
         self.transport_desc = ""
+        self.recorder: Recorder | None = None
 
         parsed = urllib.parse.urlparse(self.base_url) if self.base_url else None
         if self.mode == "ssh":
@@ -418,10 +634,16 @@ class CliTransport:
                 timeout=self.timeout,
             )
         except FileNotFoundError as e:
+            if self.recorder:
+                self.recorder.record_cli(argv, None, "", f"{argv[0]!r} not found: {e}")
             raise JenkinsError(f"cannot run CLI ({argv[0]!r} not found): {e}")
         except subprocess.TimeoutExpired:
+            if self.recorder:
+                self.recorder.record_cli(argv, None, "", "timeout")
             raise JenkinsError(f"CLI command timed out after {self.timeout}s: "
                                f"{' '.join(cmd_args)}")
+        if self.recorder:
+            self.recorder.record_cli(argv, proc.returncode, proc.stdout, proc.stderr)
         return proc.returncode, proc.stdout, proc.stderr
 
     def run_ok(self, cmd_args: list, stdin: str | None = None) -> str:
@@ -556,7 +778,9 @@ def collect_folders(items: list) -> list:
 # ---------------------------------------------------------------------------
 
 
-def http_map_items(jk: HttpTransport, api_base_url: str, depth: int, max_depth: int) -> list:
+def http_map_items(jk: HttpTransport, api_base_url: str, depth: int, max_depth: int,
+                   seen: set | None = None) -> list:
+    seen = seen if seen is not None else set()
     data = jk.get_json(api_base_url, tree="jobs[name,url,color,_class,buildable,disabled]")
     items = []
     for j in data.get("jobs", []) or []:
@@ -565,10 +789,15 @@ def http_map_items(jk: HttpTransport, api_base_url: str, depth: int, max_depth: 
                 "_class": cls, "color": j.get("color"), "buildable": j.get("buildable"),
                 "disabled": j.get("disabled"), "container": is_container(cls)}
         if node["container"] and (max_depth < 0 or depth < max_depth):
-            try:
-                node["children"] = http_map_items(jk, j["url"], depth + 1, max_depth)
-            except JenkinsError as e:
-                node["children"], node["error"] = [], str(e)
+            child = j.get("url")
+            if child in seen:                       # guard against pathological cycles
+                node["children"], node["error"] = [], "cycle detected, not recursed"
+            else:
+                seen.add(child)
+                try:
+                    node["children"] = http_map_items(jk, child, depth + 1, max_depth, seen)
+                except JenkinsError as e:
+                    node["children"], node["error"] = [], str(e)
         items.append(node)
     return items
 
@@ -988,7 +1217,8 @@ def render_text(result: dict) -> str:
 # ---------------------------------------------------------------------------
 
 
-def resolve_auth(args) -> tuple[str | None, str | None]:
+def resolve_auth(args, dotenv: dict | None = None) -> tuple[str | None, str | None]:
+    dotenv = dotenv or {}
     if args.auth_file:
         with open(args.auth_file, "r", encoding="utf-8") as fh:
             content = fh.read().strip()
@@ -996,8 +1226,9 @@ def resolve_auth(args) -> tuple[str | None, str | None]:
             raise JenkinsError("--auth-file must contain 'user:token'")
         user, token = content.split(":", 1)
         return user, token
-    user = args.user or os.environ.get("JENKINS_USER")
-    token = args.token or os.environ.get("JENKINS_TOKEN") or os.environ.get("JENKINS_PASSWORD")
+    user = args.user or os.environ.get("JENKINS_USER") or dotenv.get("JENKINS_USER")
+    token = (args.token or os.environ.get("JENKINS_TOKEN") or os.environ.get("JENKINS_PASSWORD")
+             or dotenv.get("JENKINS_TOKEN") or dotenv.get("JENKINS_PASSWORD"))
     return user, token
 
 
@@ -1011,8 +1242,9 @@ def choose_transport(args, user, token) -> str:
     return "cli" if (args.ssh or args.cli_jar) else "http"
 
 
-def build(args, profile: VersionProfile, sections: list) -> dict:
-    user, token = resolve_auth(args)
+def build(args, profile: VersionProfile, sections: list,
+          dotenv: dict | None = None, recorder: "Recorder | None" = None) -> dict:
+    user, token = resolve_auth(args, dotenv)
     transport = choose_transport(args, user, token)
     result: dict = {"source": args.url or (args.ssh_host or ""), "errors": {}}
     cli = None
@@ -1026,6 +1258,7 @@ def build(args, profile: VersionProfile, sections: list) -> dict:
                       file=sys.stderr)
                 user = token = None
             jk = HttpTransport(args.url, user, token, timeout=args.timeout, insecure=args.insecure)
+            jk.recorder = recorder
             version = jk.detect_version()
             prof = profile.resolve(version)
             caps = prof["capabilities"]
@@ -1061,6 +1294,7 @@ def build(args, profile: VersionProfile, sections: list) -> dict:
                                ssh_port=args.ssh_port, insecure=args.insecure,
                                timeout=args.timeout,
                                extra_flags=(args.cli_flags.split() if args.cli_flags else None))
+            cli.recorder = recorder
             version = cli.detect_version()
             prof = profile.resolve(version)
             cli.caps = prof["capabilities"]  # refine transport flags now version is known
@@ -1099,6 +1333,7 @@ def main(argv: list) -> int:
     conn.add_argument("--auth-file", help="file containing 'user:token'")
     conn.add_argument("--insecure", action="store_true", help="skip TLS certificate verification")
     conn.add_argument("--timeout", type=float, default=30.0, help="per-request timeout (s)")
+    conn.add_argument("--env", help="path to a .env file (default: ./.env or one next to this script)")
 
     tr = p.add_argument_group("transport")
     tr.add_argument("--transport", choices=["http", "cli", "auto"], default="http",
@@ -1123,8 +1358,21 @@ def main(argv: list) -> int:
     out.add_argument("--depth", type=int, default=-1, help="max folder recursion depth (-1 = unlimited)")
     out.add_argument("--json", action="store_true", help="emit JSON instead of the human tree")
     out.add_argument("-o", "--output", help="write to FILE instead of stdout")
+    out.add_argument("--output-dir", help="base dir for saved per-host output "
+                                          "(env JENKINS_OUTPUT_DIR); writes <dir>/hosts/<host>/")
+    out.add_argument("--no-raw", action="store_true",
+                     help="when saving to --output-dir, skip raw request/response capture")
 
     args = p.parse_args(argv)
+
+    # Resolve config: CLI flag > real env var > .env file.
+    dotenv = load_dotenv(_env_path(args.env))
+    if not args.url:
+        args.url = dotenv.get("JENKINS_URL")
+    output_dir = (args.output_dir or os.environ.get("JENKINS_OUTPUT_DIR")
+                  or dotenv.get("JENKINS_OUTPUT_DIR"))
+    if not args.insecure and str(dotenv.get("JENKINS_INSECURE", "")).lower() in ("1", "true", "yes", "on"):
+        args.insecure = True
 
     chosen = [s for s in ALL_SECTIONS if getattr(args, s)]
     if args.all:
@@ -1136,9 +1384,14 @@ def main(argv: list) -> int:
     if "credentials" in sections and "jobs" not in sections:
         sections = ["jobs"] + sections
 
+    recorder = None
+    if output_dir:
+        host = slug_host(args.url or args.ssh_host or "unknown-host")
+        recorder = Recorder(os.path.join(output_dir, "hosts", host), capture_raw=not args.no_raw)
+
     try:
         profile = VersionProfile.load(args.rules)
-        result = build(args, profile, sections)
+        result = build(args, profile, sections, dotenv=dotenv, recorder=recorder)
     except JenkinsError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
@@ -1146,13 +1399,21 @@ def main(argv: list) -> int:
         print("\ninterrupted", file=sys.stderr)
         return 130
 
-    text = json.dumps(result, indent=2) if args.json else render_text(result)
+    human = render_text(result)
+    json_text = json.dumps(result, indent=2)
+    text = json_text if args.json else human
     if args.output:
         with open(args.output, "w", encoding="utf-8") as fh:
             fh.write(text + "\n")
         print(f"wrote {args.output}", file=sys.stderr)
     else:
         print(text)
+
+    if recorder:
+        recorder.finalize(result, json_text, human)
+        kind = "parsed only" if args.no_raw else f"{recorder.seq} raw calls"
+        print(f"saved map + {kind} to {recorder.dir}/", file=sys.stderr)
+
     return 0
 
 

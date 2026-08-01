@@ -1,6 +1,7 @@
 # --- Credentials / secrets (never commit) ---
 .env
 .env.*
+!.env.example
 *.pem
 *.key
 id_rsa*
@@ -11,13 +12,18 @@ credentials.xml
 *credentials*.xml
 jenkins-map-auth-*
 
+# --- Saved output (per-host maps + raw request/response captures) ---
+# The output dir can contain full API responses — keep it local, never commit.
+output/
+out/
+output-dir/
+hosts/
+
 # --- Tool artifacts ---
 jenkins-cli.jar
 jenkins-map-cli-*.jar
 map.json
 *.map.json
-out/
-output/
 
 # --- Python / venv ---
 .venv/
